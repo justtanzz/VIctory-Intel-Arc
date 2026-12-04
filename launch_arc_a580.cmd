@@ -2,7 +2,7 @@
 setlocal EnableExtensions DisableDelayedExpansion
 
 :: ============================================================================
-:: VIctory / KLBF Lab - Intel Arc A580 8 GB
+:: VIctory / KLBF Lab - Intel Arc Universal (A380 / A580 / A750 / A770 / B570 / B580 / iGPU)
 :: ============================================================================
 ::   Usage:
 ::     launch_arc_a580.cmd
@@ -74,7 +74,7 @@ if not defined VICTORY_XESS_DIR       set "VICTORY_XESS_DIR=%ROOT%\xess"
 
 :: --- Phase 4: igdext64.dll (Get Cached Blob + Throttle Policy + Anti-TDR) ---
 if not defined VICTORY_INTEL_CACHED_BLOB     set "VICTORY_INTEL_CACHED_BLOB=auto"
-if not defined VICTORY_INTEL_BLOB_STAGE2     set "VICTORY_INTEL_BLOB_STAGE2=async"
+if not defined VICTORY_INTEL_BLOB_STAGE2     set "VICTORY_INTEL_BLOB_STAGE2=wait"
 if not defined VICTORY_D3D12_BACKGROUND      set "VICTORY_D3D12_BACKGROUND=0"
 if not defined VICTORY_INTEL_THROTTLE        set "VICTORY_INTEL_THROTTLE=0"
 if not defined VICTORY_WORLD_SINGLE_SUBMIT    set "VICTORY_WORLD_SINGLE_SUBMIT=auto"
@@ -88,13 +88,14 @@ if not defined VICTORY_INTEL_BREADCRUMBS     set "VICTORY_INTEL_BREADCRUMBS=0"
 
 :: --- Phase 4 (--features xess): Intel XeSS-SR (XMX) + XeLL + optional 1:1 FG ---
 if not defined VICTORY_XESS                  set "VICTORY_XESS=1"
-if not defined VICTORY_XESS_QUALITY          set "VICTORY_XESS_QUALITY=performance"
+if not defined VICTORY_XESS_QUALITY          set "VICTORY_XESS_QUALITY=auto"
 if not defined VICTORY_XESS_SANITIZE         set "VICTORY_XESS_SANITIZE=1"
 if not defined VICTORY_XELL                  set "VICTORY_XELL=1"
 if not defined VICTORY_XESS_FG               set "VICTORY_XESS_FG=0"
 if not defined VICTORY_GPU_PROF              set "VICTORY_GPU_PROF=auto"
 
-:: --- Phases 1-3 + PR 2: Intel Arc A580 8 GB Base Profile & Dynamic VRAM ---
+:: --- Phases 1-3 + PR 2: Intel Arc Dynamic Hardware & VRAM Auto-Scaling ---
+if not defined VICTORY_TURBO_THREADS         set "VICTORY_TURBO_THREADS=auto"
 if not defined VICTORY_VIEW_LIMIT            set "VICTORY_VIEW_LIMIT=1000000"
 if not defined VICTORY_EMPTY_CONSTANTS       set "VICTORY_EMPTY_CONSTANTS=null"
 if not defined VICTORY_WAVE_SIZE_MODE        set "VICTORY_WAVE_SIZE_MODE=auto"
@@ -107,28 +108,28 @@ if not defined VICTORY_STRIDE_CBV            set "VICTORY_STRIDE_CBV=1"
 if not defined VICTORY_SHADER_OPT            set "VICTORY_SHADER_OPT=63"
 if not defined VICTORY_INDIRECT_COMPACT      set "VICTORY_INDIRECT_COMPACT=1"
 if not defined VICTORY_INDIRECT_BATCH        set "VICTORY_INDIRECT_BATCH=2"
-if not defined VICTORY_TEXTURE_DROP_MIPS     set "VICTORY_TEXTURE_DROP_MIPS=2"
-if not defined VICTORY_TEXTURE_MAX_DIM       set "VICTORY_TEXTURE_MAX_DIM=1024"
+if not defined VICTORY_TEXTURE_DROP_MIPS     set "VICTORY_TEXTURE_DROP_MIPS=auto"
+if not defined VICTORY_TEXTURE_MAX_DIM       set "VICTORY_TEXTURE_MAX_DIM=auto"
 if not defined VICTORY_DEPTH_DROP_STENCIL    set "VICTORY_DEPTH_DROP_STENCIL=auto"
 if not defined VICTORY_ULC_OPT               set "VICTORY_ULC_OPT=1"
 if not defined VICTORY_RENDER_PASS           set "VICTORY_RENDER_PASS=0"
-:: --- VRAM 8 GB & Streaming (автобюджет от адаптера - резерв XeSS + DirectStorage) ---
+:: --- Dynamic VRAM & Streaming (auto-scales across 6 GB / 8 GB / 12 GB / 16 GB+ & Arc iGPU) ---
 :: set "VICTORY_VRAM_CEILING_MB=5632"
-if not defined VICTORY_CARD_BUFFERS_MB        set "VICTORY_CARD_BUFFERS_MB=768"
+if not defined VICTORY_CARD_BUFFERS_MB        set "VICTORY_CARD_BUFFERS_MB=auto"
 if not defined VICTORY_CARD_BUFFERS_MIN_KB    set "VICTORY_CARD_BUFFERS_MIN_KB=64"
-if not defined VICTORY_CARD_WINDOWS_MB        set "VICTORY_CARD_WINDOWS_MB=256"
+if not defined VICTORY_CARD_WINDOWS_MB        set "VICTORY_CARD_WINDOWS_MB=auto"
 if not defined VICTORY_CARD_REHASH_RUNS       set "VICTORY_CARD_REHASH_RUNS=1"
 if not defined VICTORY_LEVELS_ON_DEMAND       set "VICTORY_LEVELS_ON_DEMAND=1"
 if not defined VICTORY_LEVELS_MIN_KB          set "VICTORY_LEVELS_MIN_KB=256"
-if not defined VICTORY_TEXTURE_BUDGET_MB      set "VICTORY_TEXTURE_BUDGET_MB=3200"
-if not defined VICTORY_TEXTURE_STAGE_MS       set "VICTORY_TEXTURE_STAGE_MS=8"
+if not defined VICTORY_TEXTURE_BUDGET_MB      set "VICTORY_TEXTURE_BUDGET_MB=auto"
+if not defined VICTORY_TEXTURE_STAGE_MS       set "VICTORY_TEXTURE_STAGE_MS=16"
 if not defined VICTORY_RESIDENCY_HIGH         set "VICTORY_RESIDENCY_HIGH=1"
-if not defined VICTORY_STAGING_BLOCK_MB       set "VICTORY_STAGING_BLOCK_MB=8"
+if not defined VICTORY_STAGING_BLOCK_MB       set "VICTORY_STAGING_BLOCK_MB=auto"
 if not defined VICTORY_POOL_GATE              set "VICTORY_POOL_GATE=1"
-if not defined VICTORY_STAGING_KEPT           set "VICTORY_STAGING_KEPT=8"
-if not defined VICTORY_SHADOW_IDLE_POOL_MB    set "VICTORY_SHADOW_IDLE_POOL_MB=64"
-if not defined VICTORY_MAX_PRELUDES           set "VICTORY_MAX_PRELUDES=384"
-if not defined VICTORY_DSTORAGE_STAGING_MB    set "VICTORY_DSTORAGE_STAGING_MB=256"
+if not defined VICTORY_STAGING_KEPT           set "VICTORY_STAGING_KEPT=auto"
+if not defined VICTORY_SHADOW_IDLE_POOL_MB    set "VICTORY_SHADOW_IDLE_POOL_MB=auto"
+if not defined VICTORY_MAX_PRELUDES           set "VICTORY_MAX_PRELUDES=auto"
+if not defined VICTORY_DSTORAGE_STAGING_MB    set "VICTORY_DSTORAGE_STAGING_MB=auto"
 if not defined VICTORY_LATE_WAIT              set "VICTORY_LATE_WAIT=3"
 if not defined VICTORY_LATE_RECYCLE           set "VICTORY_LATE_RECYCLE=2"
 if not defined VICTORY_LATE_WAIT_LISTS        set "VICTORY_LATE_WAIT_LISTS=384"
@@ -144,8 +145,8 @@ if not defined VICTORY_LIBRARY_STORE_LATER    set "VICTORY_LIBRARY_STORE_LATER=1
 if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=info"
 if not defined VICTORY_CPU_VISIBLE_VRAM_MB    set "VICTORY_CPU_VISIBLE_VRAM_MB=0"
 if not defined KLBF_8GB_SAFE                  set "KLBF_8GB_SAFE=0"
-if not defined VICTORY_TEXTURE_MIP_DROP       set "VICTORY_TEXTURE_MIP_DROP=1"
-if not defined VICTORY_TEXTURE_FORCE_MIP_DROP set "VICTORY_TEXTURE_FORCE_MIP_DROP=1"
+if not defined VICTORY_TEXTURE_MIP_DROP       set "VICTORY_TEXTURE_MIP_DROP=auto"
+if not defined VICTORY_TEXTURE_FORCE_MIP_DROP set "VICTORY_TEXTURE_FORCE_MIP_DROP=auto"
 if not defined VICTORY_TEXTURE_ADAPTIVE_MIP   set "VICTORY_TEXTURE_ADAPTIVE_MIP=1"
 if not defined VICTORY_FAST_COPY              set "VICTORY_FAST_COPY=1"
 :: KLBF_EMERGENCY_RECLAIM оставить ВЫКЛЮЧЕННЫМ (вызывает трэшинг/флики текстур)
@@ -161,7 +162,7 @@ if not defined KLBF_LIST_LAZY                set "KLBF_LIST_LAZY=1"
 if not defined KLBF_REFRESH_COALESCE         set "KLBF_REFRESH_COALESCE=1"
 if not defined KLBF_SHRINK_KEPT              set "KLBF_SHRINK_KEPT=1"
 if not defined KLBF_PRIORITY                 set "KLBF_PRIORITY=1"
-if not defined VICTORY_AMBIENT               set "VICTORY_AMBIENT=0.5"
+if not defined VICTORY_AMBIENT               set "VICTORY_AMBIENT=0.85"
 if not defined VICTORY_AMBIENT_AIR           set "VICTORY_AMBIENT_AIR=1.0"
 if not defined VICTORY_AMBIENT_MOST          set "VICTORY_AMBIENT_MOST=0"
 

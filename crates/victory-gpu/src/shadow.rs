@@ -168,13 +168,32 @@ pub(crate) fn cards() -> bool {
 ///   without a hard 1 MiB clamp).
 /// - `VICTORY_CARD_BUFFERS_MB` (default `256` MiB on 8 GB class GPUs, `512` MiB
 ///   otherwise; `card_for` also enforces the 8 GB VRAM soft-cap ceiling).
+#[cfg_attr(not(test), allow(dead_code))]
 fn card_limits_for(
     is_8gb: bool,
     env_min_kb: Option<&str>,
     env_min_mb: Option<&str>,
     env_max_mb: Option<&str>,
 ) -> (u64, u64) {
-    let parse_u64 = |raw: Option<&str>| raw.and_then(|v| v.trim().parse::<u64>().ok());
+    card_limits_with_default(
+        if is_8gb { 256 } else { 512 },
+        env_min_kb,
+        env_min_mb,
+        env_max_mb,
+    )
+}
+
+fn card_limits_with_default(
+    default_max_mb: u64,
+    env_min_kb: Option<&str>,
+    env_min_mb: Option<&str>,
+    env_max_mb: Option<&str>,
+) -> (u64, u64) {
+    let parse_u64 = |raw: Option<&str>| {
+        raw.map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+            .and_then(|v| v.parse::<u64>().ok())
+    };
     let min_bytes = if let Some(kib) = parse_u64(env_min_kb).filter(|&k| k > 0) {
         kib.saturating_mul(1 << 10)
     } else if let Some(mib) = parse_u64(env_min_mb) {
@@ -182,7 +201,6 @@ fn card_limits_for(
     } else {
         64 << 10
     };
-    let default_max_mb = if is_8gb { 256 } else { 512 };
     let max_bytes = parse_u64(env_max_mb)
         .unwrap_or(default_max_mb)
         .saturating_mul(1 << 20);
@@ -192,14 +210,16 @@ fn card_limits_for(
 fn card_limits() -> (u64, u64) {
     static LIMITS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
     *LIMITS.get_or_init(|| {
-        let is_8gb = crate::residency::is_8gb_class();
-        let limits = card_limits_for(
-            is_8gb,
+        let tier = crate::residency::active_vram_tier();
+        let is_8gb = tier.is_compact();
+        let limits = card_limits_with_default(
+            tier.default_card_buffers_mb(),
             std::env::var("VICTORY_CARD_BUFFERS_MIN_KB").ok().as_deref(),
             std::env::var("VICTORY_CARD_BUFFERS_MIN_MB").ok().as_deref(),
             std::env::var("VICTORY_CARD_BUFFERS_MB").ok().as_deref(),
         );
         tracing::info!(
+            vram_tier = tier.as_str(),
             is_8gb,
             card_buffers_min_kb = limits.0 >> 10,
             card_buffers_max_mb = limits.1 >> 20,
@@ -333,7 +353,16 @@ fn card_for(len: u64, size: u64) -> Option<ID3D12Resource> {
 fn window_card_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_CARD_WINDOWS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+        if let Ok(raw) = std::env::var("VICTORY_CARD_WINDOWS_MB") {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("auto") {
+                return crate::residency::active_vram_tier().default_card_windows_mb() << 20;
+            }
+            if let Ok(mb) = trimmed.parse::<u64>() {
+                return mb << 20;
+            }
+        }
+        0
     })
 }
 
@@ -974,8 +1003,21 @@ fn idle_snapshot_pool_limit() -> usize {
     *LIMIT.get_or_init(|| {
         std::env::var("VICTORY_SHADOW_IDLE_POOL_MB")
             .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(DEFAULT_IDLE_SNAPSHOT_POOL_MIB)
+            .and_then(|v| {
+                let t = v.trim();
+                if t.is_empty() || t.eq_ignore_ascii_case("auto") {
+                    None
+                } else {
+                    t.parse::<usize>().ok()
+                }
+            })
+            .unwrap_or_else(|| {
+                if crate::residency::tight_host_ram() {
+                    16
+                } else {
+                    DEFAULT_IDLE_SNAPSHOT_POOL_MIB
+                }
+            })
             << 20
     })
 }

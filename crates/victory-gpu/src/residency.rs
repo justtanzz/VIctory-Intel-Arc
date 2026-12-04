@@ -19,25 +19,278 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 pub(crate) const MIB: u64 = 1 << 20;
 pub(crate) const GIB: u64 = 1 << 30;
 
-/// Dedicated VRAM threshold below which the 8 GB class profile (Arc A580) activates.
+/// Dedicated VRAM floor below which an adapter uses shared host RAM (e.g. Arc iGPU).
+const SHARED_IGPU_MAX: u64 = 1_536 * MIB; // 1.5 GiB
+/// Dedicated VRAM threshold for 6 GB class GPUs (e.g. Intel Arc A310 4 GB / A380 6 GB).
+const CLASS_6GB_MAX: u64 = 6_656 * MIB; // 6.5 GiB
+/// Dedicated VRAM threshold below which the 8 GB class profile (Arc A580/A750/A770 8 GB) activates.
 const CLASS_8GB_MAX: u64 = 8_704 * MIB; // 8.5 GiB
+/// Dedicated VRAM threshold for 10–12 GB class GPUs (e.g. Intel Arc B570 10 GB / B580 12 GB).
+const CLASS_12GB_MAX: u64 = 13_312 * MIB; // 13.0 GiB
 /// Default soft residency ceiling on 8 GB class cards (6.6 GiB).
 const DEFAULT_8GB_SOFT_MIB: u64 = 6_758;
 /// Default hard residency ceiling on 8 GB class cards (7.0 GiB).
 const DEFAULT_8GB_HARD_MIB: u64 = 7_168;
-/// Safety reserve subtracted from DXGI local budget for Win10 DWM + driver overhead.
+/// Safety reserve subtracted from DXGI local budget for Win10/11 DWM + driver overhead.
 const DXGI_DWM_RESERVE: u64 = 256 * MIB;
-/// Default CPU-Visible VRAM write-only dynamic buffer quota on 8 GB cards (256 MiB).
+/// Default CPU-Visible VRAM write-only dynamic buffer quota on non-Intel 8 GB cards (256 MiB).
 const DEFAULT_CPU_VISIBLE_VRAM_MIB: u64 = 256;
 /// Default Intel XeSS-SR XMX weight + scratch heap reserve (256 MiB) when
 /// `xessGetProperties` / DXGI delta cannot observe full permanent weights yet.
 #[cfg(feature = "xess")]
 const DEFAULT_XESS_VRAM_RESERVE_MIB: u64 = 256;
 
+/// Detected Intel GPU architecture family (or non-Intel).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntelGpuFamily {
+    /// Intel Arc Alchemist discrete/mobile (Xe-HPG: A310, A380, A580, A750, A770).
+    ArcAlchemist,
+    /// Intel Arc Battlemage discrete (Xe2-HPG: B570, B580).
+    ArcBattlemage,
+    /// Intel Arc / Xe integrated graphics sharing system memory (Meteor/Lunar/Arrow Lake).
+    ArcIntegrated,
+    /// Other Intel graphics adapter.
+    OtherIntel,
+    /// Non-Intel adapter (AMD, NVIDIA, Microsoft WARP, etc.).
+    NonIntel,
+}
+
+impl IntelGpuFamily {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ArcAlchemist => "arc-alchemist",
+            Self::ArcBattlemage => "arc-battlemage",
+            Self::ArcIntegrated => "arc-igpu",
+            Self::OtherIntel => "intel-other",
+            Self::NonIntel => "non-intel",
+        }
+    }
+}
+
+/// Hardware VRAM scaling tier dynamically selected from adapter VRAM & model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuVramTier {
+    /// Integrated / shared-VRAM GPU (`< 1.5 GiB` dedicated, e.g. Arc iGPU).
+    SharedIgpu,
+    /// 4–6 GB discrete GPU (`1.5..=6.5 GiB`, e.g. Arc A310 / A380 6 GB).
+    Tier6Gb,
+    /// 8 GB discrete GPU (`6.5..=8.5 GiB`, e.g. Arc A580 / A750 / A770 8 GB).
+    Tier8Gb,
+    /// 10–12 GB discrete GPU (`8.5..=13.0 GiB`, e.g. Arc B570 10 GB / B580 12 GB).
+    Tier12Gb,
+    /// 16+ GB discrete GPU (`> 13.0 GiB`, e.g. Arc A770 16 GB).
+    Tier16GbPlus,
+}
+
+impl GpuVramTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SharedIgpu => "shared-igpu",
+            Self::Tier6Gb => "6gb",
+            Self::Tier8Gb => "8gb",
+            Self::Tier12Gb => "12gb",
+            Self::Tier16GbPlus => "16gb+",
+        }
+    }
+
+    /// True for memory-constrained tiers (`<= 8.5 GiB` dedicated or shared iGPU)
+    /// that use compact pool blocks and aggressive spare reclamation.
+    pub const fn is_compact(self) -> bool {
+        matches!(self, Self::SharedIgpu | Self::Tier6Gb | Self::Tier8Gb)
+    }
+
+    /// Default number of top mips to drop on large world textures (`VICTORY_TEXTURE_DROP_MIPS=auto`).
+    pub fn default_drop_mips(self) -> u32 {
+        self.default_drop_mips_for(tight_host_ram())
+    }
+
+    pub const fn default_drop_mips_for(self, tight_ram: bool) -> u32 {
+        if tight_ram {
+            return 2;
+        }
+        match self {
+            Self::SharedIgpu | Self::Tier6Gb | Self::Tier8Gb => 2,
+            // No 4K textures at the moment: 2K keeps the CPU detile/upload
+            // queue from backing up (30k deferred textures crashed a run).
+            Self::Tier12Gb | Self::Tier16GbPlus => 1,
+        }
+    }
+
+    /// Default maximum texture dimension preserved when dropping mips (`VICTORY_TEXTURE_MAX_DIM=auto`).
+    pub fn default_max_tex_dim(self) -> u64 {
+        self.default_max_tex_dim_for(tight_host_ram())
+    }
+
+    pub const fn default_max_tex_dim_for(self, tight_ram: bool) -> u64 {
+        if tight_ram {
+            return 1024;
+        }
+        match self {
+            Self::SharedIgpu | Self::Tier6Gb | Self::Tier8Gb => 1024,
+            Self::Tier12Gb | Self::Tier16GbPlus => 2048,
+        }
+    }
+
+    /// Default bindless world-texture VRAM budget in MiB (`VICTORY_TEXTURE_BUDGET_MB=auto`).
+    pub fn default_texture_budget_mb(self) -> u64 {
+        self.default_texture_budget_mb_for(tight_host_ram(), limited_host_ram())
+    }
+
+    pub const fn default_texture_budget_mb_for(self, tight_ram: bool, limited_ram: bool) -> u64 {
+        if tight_ram {
+            return match self {
+                Self::SharedIgpu => 1536,
+                Self::Tier6Gb => 1792,
+                Self::Tier8Gb => 2816,
+                Self::Tier12Gb => 5120,
+                Self::Tier16GbPlus => 8192,
+            };
+        }
+        match self {
+            Self::SharedIgpu => {
+                if limited_ram {
+                    1792
+                } else {
+                    2816
+                }
+            }
+            Self::Tier6Gb => 2200,
+            Self::Tier8Gb => 3200,
+            Self::Tier12Gb => 6400,
+            Self::Tier16GbPlus => 10240,
+        }
+    }
+
+    /// Default title-buffer VRAM mirror cap in MiB (`VICTORY_CARD_BUFFERS_MB=auto`).
+    pub fn default_card_buffers_mb(self) -> u64 {
+        self.default_card_buffers_mb_for(tight_host_ram())
+    }
+
+    pub const fn default_card_buffers_mb_for(self, tight_ram: bool) -> u64 {
+        if tight_ram {
+            return match self {
+                Self::SharedIgpu => 256,
+                Self::Tier6Gb => 384,
+                Self::Tier8Gb | Self::Tier12Gb | Self::Tier16GbPlus => 512,
+            };
+        }
+        match self {
+            Self::SharedIgpu => 256,
+            Self::Tier6Gb => 384,
+            Self::Tier8Gb => 768,
+            Self::Tier12Gb => 1024,
+            Self::Tier16GbPlus => 1536,
+        }
+    }
+
+    /// Default non-buffer title window VRAM mirror cap in MiB (`VICTORY_CARD_WINDOWS_MB=auto`).
+    pub fn default_card_windows_mb(self) -> u64 {
+        self.default_card_windows_mb_for(tight_host_ram())
+    }
+
+    pub const fn default_card_windows_mb_for(self, tight_ram: bool) -> u64 {
+        if tight_ram {
+            return match self {
+                Self::SharedIgpu => 0,
+                Self::Tier6Gb | Self::Tier8Gb | Self::Tier12Gb | Self::Tier16GbPlus => 128,
+            };
+        }
+        match self {
+            Self::SharedIgpu => 0,
+            Self::Tier6Gb => 128,
+            Self::Tier8Gb => 256,
+            Self::Tier12Gb => 384,
+            Self::Tier16GbPlus => 512,
+        }
+    }
+
+    /// Default empty staging upload blocks kept (`VICTORY_STAGING_KEPT=auto`).
+    pub fn default_staging_kept(self) -> usize {
+        if tight_host_ram() {
+            return 1;
+        }
+        if limited_host_ram() {
+            return match self {
+                Self::SharedIgpu => 2,
+                Self::Tier6Gb | Self::Tier8Gb => 4,
+                Self::Tier12Gb | Self::Tier16GbPlus => 8,
+            };
+        }
+        match self {
+            Self::SharedIgpu => 4,
+            Self::Tier6Gb => 6,
+            Self::Tier8Gb => 8,
+            Self::Tier12Gb => 12,
+            Self::Tier16GbPlus => 16,
+        }
+    }
+
+    /// Default staging upload block size in MiB (`VICTORY_STAGING_BLOCK_MB=auto`).
+    pub fn default_staging_block_mb(self) -> u64 {
+        if tight_host_ram() {
+            return 4;
+        }
+        if limited_host_ram() {
+            return 8;
+        }
+        match self {
+            Self::SharedIgpu | Self::Tier6Gb | Self::Tier8Gb => 8,
+            Self::Tier12Gb | Self::Tier16GbPlus => 16,
+        }
+    }
+}
+
+/// Pure classifier mapping `(vendor_id, device_id, dedicated_bytes)` to [`IntelGpuFamily`].
+pub(crate) fn classify_intel_family(
+    vendor_id: u32,
+    device_id: u32,
+    dedicated_bytes: u64,
+) -> IntelGpuFamily {
+    if vendor_id != 0x8086 {
+        return IntelGpuFamily::NonIntel;
+    }
+    match device_id {
+        // Intel Arc Alchemist DG2 (A310, A380, A580, A750, A770, Pro A-series, mobile A-series)
+        0x5690..=0x56FF => IntelGpuFamily::ArcAlchemist,
+        // Intel Arc Battlemage BMG-G21 / Xe2 discrete (B570, B580, Pro B-series)
+        0xE200..=0xE2FF => IntelGpuFamily::ArcBattlemage,
+        // Meteor Lake / Arrow Lake / Lunar Lake / Panther Lake Arc iGPUs
+        0x7D40..=0x7D6F | 0x64A0..=0x64FF | 0xB080..=0xB0FF => IntelGpuFamily::ArcIntegrated,
+        _ if dedicated_bytes > 0 && dedicated_bytes <= SHARED_IGPU_MAX => {
+            IntelGpuFamily::ArcIntegrated
+        }
+        _ => IntelGpuFamily::OtherIntel,
+    }
+}
+
+/// Pure classifier mapping `(dedicated_bytes, shared_bytes)` to [`GpuVramTier`].
+pub(crate) fn classify_vram_tier(dedicated_bytes: u64, shared_bytes: u64) -> GpuVramTier {
+    if dedicated_bytes == 0 {
+        if shared_bytes > 0 {
+            return GpuVramTier::SharedIgpu;
+        }
+        return GpuVramTier::Tier8Gb;
+    }
+    if dedicated_bytes <= SHARED_IGPU_MAX {
+        GpuVramTier::SharedIgpu
+    } else if dedicated_bytes <= CLASS_6GB_MAX {
+        GpuVramTier::Tier6Gb
+    } else if dedicated_bytes <= CLASS_8GB_MAX {
+        GpuVramTier::Tier8Gb
+    } else if dedicated_bytes <= CLASS_12GB_MAX {
+        GpuVramTier::Tier12Gb
+    } else {
+        GpuVramTier::Tier16GbPlus
+    }
+}
+
 static PRESSURED: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 
 static ADAPTER_VRAM_BYTES: AtomicU64 = AtomicU64::new(0);
+static ADAPTER_SHARED_BYTES: AtomicU64 = AtomicU64::new(0);
+static ADAPTER_VENDOR_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static ADAPTER_DEVICE_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static XESS_VRAM_RESERVE_BYTES: AtomicU64 = AtomicU64::new(0);
 static VRAM_PRESSURED: AtomicBool = AtomicBool::new(false);
 static VRAM_CRITICAL: AtomicBool = AtomicBool::new(false);
@@ -61,17 +314,143 @@ fn memory_status() -> Option<MEMORYSTATUSEX> {
     (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status)
 }
 
+/// Probes the primary hardware DXGI adapter once if D3D12 device creation has not
+/// populated `ADAPTER_VRAM_BYTES` yet (e.g. when `run.rs` queries `recommended_ffx_scale`
+/// before the title creates its D3D12 device). Skipped under `#[cfg(test)]` so unit
+/// tests remain deterministic regardless of the build machine's GPU.
+#[cfg(not(test))]
+fn ensure_adapter_probed() {
+    use std::sync::Once;
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+        IDXGIAdapter1, IDXGIFactory4, IDXGIFactory6,
+    };
+    use windows::core::Interface;
+
+    static PROBE: Once = Once::new();
+    if ADAPTER_VRAM_BYTES.load(Ordering::Relaxed) != 0
+        || ADAPTER_SHARED_BYTES.load(Ordering::Relaxed) != 0
+    {
+        return;
+    }
+    PROBE.call_once(|| {
+        if ADAPTER_VRAM_BYTES.load(Ordering::Relaxed) != 0 {
+            return;
+        }
+        // SAFETY: standard read-only DXGI adapter enumeration.
+        let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory4>() }) else {
+            return;
+        };
+        let mut best: Option<(u32, u32, u64, u64)> = None;
+        if let Ok(f6) = factory.cast::<IDXGIFactory6>() {
+            let mut idx = 0;
+            while let Ok(adapter) = unsafe {
+                f6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                    idx,
+                    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                )
+            } {
+                idx += 1;
+                if let Ok(desc) = unsafe { adapter.GetDesc1() }
+                    && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0
+                {
+                    best = Some((
+                        desc.VendorId,
+                        desc.DeviceId,
+                        desc.DedicatedVideoMemory as u64,
+                        desc.SharedSystemMemory as u64,
+                    ));
+                    break;
+                }
+            }
+        }
+        if best.is_none() {
+            let mut idx = 0;
+            while let Ok(adapter) = unsafe { factory.EnumAdapters1(idx) } {
+                idx += 1;
+                if let Ok(desc) = unsafe { adapter.GetDesc1() }
+                    && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0
+                {
+                    let cand = (
+                        desc.VendorId,
+                        desc.DeviceId,
+                        desc.DedicatedVideoMemory as u64,
+                        desc.SharedSystemMemory as u64,
+                    );
+                    if best.is_none_or(|b| cand.2 > b.2) {
+                        best = Some(cand);
+                    }
+                }
+            }
+        }
+        if let Some((vendor, device, dedicated, shared)) = best
+            && ADAPTER_VRAM_BYTES.load(Ordering::Relaxed) == 0
+        {
+            set_adapter_details(vendor, device, dedicated, shared);
+        }
+    });
+}
+
+#[cfg(test)]
+fn ensure_adapter_probed() {}
+
+/// Records the active adapter's PCI IDs and dedicated/shared memory sizes.
+pub(crate) fn set_adapter_details(
+    vendor_id: u32,
+    device_id: u32,
+    dedicated_bytes: u64,
+    shared_bytes: u64,
+) {
+    if vendor_id != 0 {
+        ADAPTER_VENDOR_ID.store(vendor_id, Ordering::Relaxed);
+    }
+    if device_id != 0 {
+        ADAPTER_DEVICE_ID.store(device_id, Ordering::Relaxed);
+    }
+    if dedicated_bytes > 0 {
+        ADAPTER_VRAM_BYTES.store(dedicated_bytes, Ordering::Relaxed);
+    }
+    if shared_bytes > 0 {
+        ADAPTER_SHARED_BYTES.store(shared_bytes, Ordering::Relaxed);
+    }
+}
+
 /// Records the active adapter's dedicated VRAM size (`DXGI_ADAPTER_DESC1::DedicatedVideoMemory`).
+#[allow(dead_code)]
 pub(crate) fn set_adapter_vram(dedicated_bytes: u64) {
     if dedicated_bytes > 0 {
         ADAPTER_VRAM_BYTES.store(dedicated_bytes, Ordering::Relaxed);
     }
 }
 
-/// True when the active adapter is an 8 GB class discrete GPU (e.g. Intel Arc A580 8 GB).
+/// Active hardware VRAM tier (probing DXGI early if needed).
+pub fn active_vram_tier() -> GpuVramTier {
+    ensure_adapter_probed();
+    classify_vram_tier(
+        ADAPTER_VRAM_BYTES.load(Ordering::Relaxed),
+        ADAPTER_SHARED_BYTES.load(Ordering::Relaxed),
+    )
+}
+
+/// Active Intel GPU architecture family (probing DXGI early if needed).
+pub fn active_intel_family() -> IntelGpuFamily {
+    ensure_adapter_probed();
+    classify_intel_family(
+        ADAPTER_VENDOR_ID.load(Ordering::Relaxed),
+        ADAPTER_DEVICE_ID.load(Ordering::Relaxed),
+        ADAPTER_VRAM_BYTES.load(Ordering::Relaxed),
+    )
+}
+
+/// True when the active adapter is a memory-constrained (`<= 8.5 GiB` or shared iGPU) GPU.
 pub(crate) fn is_8gb_class() -> bool {
+    ensure_adapter_probed();
     let vram = ADAPTER_VRAM_BYTES.load(Ordering::Relaxed);
-    vram > 0 && vram <= CLASS_8GB_MAX
+    let shared = ADAPTER_SHARED_BYTES.load(Ordering::Relaxed);
+    if vram == 0 && shared == 0 {
+        return false;
+    }
+    classify_vram_tier(vram, shared).is_compact()
 }
 
 /// Default XeSS-SR VRAM safety reserve in bytes (`256 MiB`).
@@ -151,7 +530,23 @@ pub(crate) fn compute_vram_ceilings_for(
         return (soft, hard);
     }
     let avail_vram = dedicated_vram.saturating_sub(xess_reserve);
-    if dedicated_vram > 0 && dedicated_vram <= CLASS_8GB_MAX {
+    if dedicated_vram > 0 && dedicated_vram <= SHARED_IGPU_MAX {
+        // Shared-VRAM iGPU (e.g. Intel Arc iGPU with 128–512 MiB carveout):
+        // size residency against DXGI local/shared budget rather than a 6.6 GiB dGPU target.
+        if safe_dxgi > 0 {
+            let soft = (safe_dxgi / 100).saturating_mul(78);
+            let hard = (safe_dxgi / 100).saturating_mul(86);
+            (soft.min(hard), hard)
+        } else {
+            (2_560 * MIB, 3_072 * MIB)
+        }
+    } else if dedicated_vram > SHARED_IGPU_MAX && dedicated_vram <= CLASS_6GB_MAX {
+        // 4–6 GB discrete GPU (e.g. Intel Arc A310 4 GB / A380 6 GB):
+        let soft = (avail_vram / 100).saturating_mul(83);
+        let hard = (avail_vram / 100).saturating_mul(88);
+        let hard_clamped = clamp_dxgi(hard);
+        (clamp_dxgi(soft).min(hard_clamped), hard_clamped)
+    } else if dedicated_vram > CLASS_6GB_MAX && dedicated_vram <= CLASS_8GB_MAX {
         let (soft, hard) = if xess_reserve > 0 {
             (
                 (avail_vram / 100).saturating_mul(85),
@@ -194,6 +589,7 @@ pub(crate) fn compute_vram_ceilings(
 /// Effective `(soft_ceiling, hard_ceiling)` in bytes for the active adapter,
 /// dynamically scaling from dedicated VRAM minus active XeSS reserve.
 pub(crate) fn vram_ceilings(dxgi_budget: u64) -> (u64, u64) {
+    ensure_adapter_probed();
     compute_vram_ceilings_for(
         dxgi_budget,
         ADAPTER_VRAM_BYTES.load(Ordering::Relaxed),
@@ -217,15 +613,20 @@ static CPU_VISIBLE_VRAM_ALLOCS: AtomicU64 = AtomicU64::new(0);
 static CPU_VISIBLE_VRAM_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 
 /// Configured quota for write-only CPU-Visible VRAM buffers (`VICTORY_CPU_VISIBLE_VRAM_MB`,
-/// default `256 MiB` on 8 GB class cards, `512 MiB` on larger cards; `0` disables).
+/// default `0` on Intel Arc where `igdext` CPU-visible heaps inflate `Shared` and corrupt
+/// streamed textures, `256 MiB` on non-Intel 8 GB cards, `512 MiB` on larger non-Intel cards).
 pub(crate) fn cpu_visible_vram_quota() -> u64 {
     static QUOTA: OnceLock<u64> = OnceLock::new();
     *QUOTA.get_or_init(|| {
+        ensure_adapter_probed();
         if let Some(mb) = std::env::var("VICTORY_CPU_VISIBLE_VRAM_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
         {
             return mb * MIB;
+        }
+        if ADAPTER_VENDOR_ID.load(Ordering::Relaxed) == 0x8086 {
+            return 0;
         }
         if is_8gb_class() {
             DEFAULT_CPU_VISIBLE_VRAM_MIB * MIB
@@ -365,6 +766,13 @@ pub(crate) fn allow_staging_growth_with_pending(bake: bool, pending: u64) -> boo
 pub(crate) fn limited_host_ram() -> bool {
     static LIMITED: OnceLock<bool> = OnceLock::new();
     *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
+}
+
+/// True on `<= 16 GB` physical RAM systems where host-RAM pools must stay tight
+/// to avoid Windows page-file thrashing.
+pub(crate) fn tight_host_ram() -> bool {
+    static TIGHT: OnceLock<bool> = OnceLock::new();
+    *TIGHT.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 16 * GIB + 512 * MIB))
 }
 
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
@@ -1148,5 +1556,76 @@ mod tests {
 
         let empties = drain_order(&candidates, &live_by_block, &block_sizes, true);
         assert_eq!(empties, [(2, 2 * MIB), (1, 2 * MIB), (3, 16 * MIB)]);
+    }
+
+    #[test]
+    fn intel_gpu_family_and_vram_tiers_cover_arc_lineup() {
+        // Intel Arc Alchemist A380 6 GB, A580 8 GB, A770 16 GB:
+        assert_eq!(
+            classify_intel_family(0x8086, 0x56A5, 6_144 * MIB),
+            IntelGpuFamily::ArcAlchemist
+        );
+        assert_eq!(
+            classify_intel_family(0x8086, 0x56A2, 8_192 * MIB),
+            IntelGpuFamily::ArcAlchemist
+        );
+        assert_eq!(
+            classify_intel_family(0x8086, 0x56A0, 16_258 * MIB),
+            IntelGpuFamily::ArcAlchemist
+        );
+        // Intel Arc Battlemage B570 10 GB / B580 12 GB:
+        assert_eq!(
+            classify_intel_family(0x8086, 0xE20B, 12_288 * MIB),
+            IntelGpuFamily::ArcBattlemage
+        );
+        // Intel Arc iGPU (Meteor/Lunar/Arrow Lake):
+        assert_eq!(
+            classify_intel_family(0x8086, 0x7D55, 128 * MIB),
+            IntelGpuFamily::ArcIntegrated
+        );
+        assert_eq!(
+            classify_intel_family(0x10DE, 0x2684, 24_576 * MIB),
+            IntelGpuFamily::NonIntel
+        );
+
+        // Tier mapping & scaling presets across 128 MiB iGPU -> 6 GB -> 8 GB -> 10/12 GB -> 16 GB:
+        let igpu = classify_vram_tier(128 * MIB, 16_384 * MIB);
+        let t6 = classify_vram_tier(6_144 * MIB, 16_384 * MIB);
+        let t8 = classify_vram_tier(8_192 * MIB, 16_384 * MIB);
+        let t10 = classify_vram_tier(10_240 * MIB, 16_384 * MIB);
+        let t12 = classify_vram_tier(12_288 * MIB, 16_384 * MIB);
+        let t16 = classify_vram_tier(16_258 * MIB, 16_384 * MIB);
+        assert_eq!(igpu, GpuVramTier::SharedIgpu);
+        assert_eq!(t6, GpuVramTier::Tier6Gb);
+        assert_eq!(t8, GpuVramTier::Tier8Gb);
+        assert_eq!(t10, GpuVramTier::Tier12Gb);
+        assert_eq!(t12, GpuVramTier::Tier12Gb);
+        assert_eq!(t16, GpuVramTier::Tier16GbPlus);
+
+        assert_eq!(t8.default_drop_mips_for(false), 2);
+        assert_eq!(t12.default_drop_mips_for(false), 1);
+        assert_eq!(t16.default_drop_mips_for(false), 1);
+        assert_eq!(t16.default_drop_mips_for(true), 2);
+        assert_eq!(t8.default_max_tex_dim_for(false), 1024);
+        assert_eq!(t12.default_max_tex_dim_for(false), 2048);
+        assert_eq!(t16.default_max_tex_dim_for(false), 2048);
+        assert_eq!(t16.default_max_tex_dim_for(true), 1024);
+        assert!(t6.default_texture_budget_mb_for(false, false) < t8.default_texture_budget_mb_for(false, false));
+        assert!(t8.default_texture_budget_mb_for(false, false) < t12.default_texture_budget_mb_for(false, false));
+        assert!(t12.default_texture_budget_mb_for(false, false) < t16.default_texture_budget_mb_for(false, false));
+        assert_eq!(t8.default_texture_budget_mb_for(true, true), 2816);
+        assert_eq!(t12.default_texture_budget_mb_for(true, true), 5120);
+        assert_eq!(t16.default_texture_budget_mb_for(true, true), 8192);
+        assert_eq!(igpu.default_card_windows_mb_for(false), 0);
+        assert!(t16.default_card_buffers_mb_for(false) > t8.default_card_buffers_mb_for(false));
+        assert_eq!(t16.default_card_buffers_mb_for(true), 512);
+        assert_eq!(t16.default_card_windows_mb_for(true), 128);
+
+        // 6 GB Arc A380 and shared iGPU ceilings stay safely below physical budget:
+        let (soft_6g, hard_6g) = compute_vram_ceilings_for(5_500 * MIB, 6_144 * MIB, 256 * MIB, None);
+        assert!(soft_6g < hard_6g && hard_6g <= (5_500 - 256) * MIB);
+        let (soft_igpu, hard_igpu) =
+            compute_vram_ceilings_for(7_200 * MIB, 128 * MIB, 256 * MIB, None);
+        assert!(soft_igpu < hard_igpu && hard_igpu <= (7_200 - 256) * MIB);
     }
 }

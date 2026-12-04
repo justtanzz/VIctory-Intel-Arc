@@ -136,16 +136,48 @@ static POOL_NEXT: AtomicUsize = AtomicUsize::new(0);
 static POOL: OnceLock<Pool> = OnceLock::new();
 static HELPERS_STARTED: OnceLock<usize> = OnceLock::new();
 
+/// Hard upper bound on turbo workers: past this the per-frame work (a few
+/// hundred command lists) and memory bandwidth stop scaling.
+const MAX_TURBO_THREADS: usize = 16;
+
+/// Default turbo pool size from the logical CPU count.
+///
+/// The pool's caller thread takes part in every `parallel_for`, and the
+/// encode work is bursty (frame-synchronous), so idle OS/audio threads
+/// preempt cheaply: on small CPUs every logical CPU is used. On bigger CPUs
+/// a couple are left free for the render/submit thread, DirectStorage
+/// workers and the OS, since the encode loop is memory-bound and gains
+/// little past ~16 threads.
+///   1-2 logical CPUs  -> all of them
+///   3-16              -> all but 2 (leaves room for title, DirectStorage, submitter)
+///   17+               -> all but 4, at most 16
+fn default_turbo_threads(logical_cpus: usize) -> usize {
+    let n = logical_cpus.max(1);
+    let workers = match n {
+        1..=2 => n,
+        3..=16 => n - 2,
+        _ => n - 4,
+    };
+    workers.clamp(1, MAX_TURBO_THREADS)
+}
+
 fn worker_count() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
         let default = std::thread::available_parallelism()
-            .map_or(4, |n| (n.get() / 3).clamp(2, 6));
+            .map_or(4, |n| default_turbo_threads(n.get()));
         std::env::var("VICTORY_TURBO_THREADS")
             .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
+            .and_then(|v| {
+                let t = v.trim();
+                if t.is_empty() || t.eq_ignore_ascii_case("auto") {
+                    None
+                } else {
+                    t.parse::<usize>().ok()
+                }
+            })
             .unwrap_or(default)
-            .clamp(1, 12)
+            .clamp(1, MAX_TURBO_THREADS)
     })
 }
 
@@ -338,5 +370,18 @@ mod tests {
             hits[i].fetch_add(1, Ordering::Relaxed);
         });
         assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1));
+    }
+
+    #[test]
+    fn default_turbo_threads_scales_for_6_to_24_logical_cpus() {
+        assert_eq!(default_turbo_threads(1), 1);
+        assert_eq!(default_turbo_threads(2), 2);
+        assert_eq!(default_turbo_threads(4), 2);
+        assert_eq!(default_turbo_threads(6), 4);
+        assert_eq!(default_turbo_threads(8), 6);
+        assert_eq!(default_turbo_threads(12), 10);
+        assert_eq!(default_turbo_threads(16), 14);
+        assert_eq!(default_turbo_threads(24), 16);
+        assert_eq!(default_turbo_threads(32), 16);
     }
 }

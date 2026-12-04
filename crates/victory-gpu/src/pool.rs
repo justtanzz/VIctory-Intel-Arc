@@ -52,10 +52,8 @@ const SPARE_MIN: usize = 1;
 const SPARE_8GB_MAX: usize = 2;
 /// Max empty texture blocks kept on `> 8.5 GiB` GPUs (`16` blocks).
 const SPARE_LARGE_MAX: usize = 16;
-/// Max empty staging upload blocks kept on limited-RAM (`<= 32 GiB`) hosts.
-const STAGING_LIMITED_MAX: usize = 2;
-/// Max empty staging upload blocks kept on `> 32 GiB` hosts (`4` default,
-/// configurable via `VICTORY_STAGING_KEPT`).
+/// Initial empty staging upload blocks cap before runtime VRAM-tier initialization
+/// (configurable via `VICTORY_STAGING_KEPT`).
 const STAGING_KEPT: usize = 4;
 
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE_MIN);
@@ -90,15 +88,16 @@ fn staging_kept_cap() -> usize {
     *CAP.get_or_init(|| {
         std::env::var("VICTORY_STAGING_KEPT")
             .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .map(|v| v.clamp(0, 16))
-            .unwrap_or_else(|| {
-                if crate::residency::limited_host_ram() {
-                    STAGING_LIMITED_MAX
+            .and_then(|v| {
+                let t = v.trim();
+                if t.is_empty() || t.eq_ignore_ascii_case("auto") {
+                    None
                 } else {
-                    STAGING_KEPT
+                    t.parse::<usize>().ok()
                 }
             })
+            .map(|v| v.clamp(0, 24))
+            .unwrap_or_else(|| crate::residency::active_vram_tier().default_staging_kept())
     })
 }
 
@@ -123,22 +122,25 @@ pub(crate) fn block_bytes() -> u64 {
     })
 }
 
-/// Staging upload block size (`VICTORY_STAGING_BLOCK_MB`, default 8 MiB on 8 GB /
-/// <=32 GiB RAM hosts so few long-lived staging pieces cannot pin large Shared RAM blocks).
+/// Staging upload block size (`VICTORY_STAGING_BLOCK_MB`, default `auto` by VRAM tier /
+/// host RAM: `8 MiB` on `<= 8.5 GiB` or `<= 32 GiB` RAM, `16 MiB` on larger GPUs).
 pub(crate) fn staging_block_bytes() -> u64 {
     static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
         if let Some(mb) = std::env::var("VICTORY_STAGING_BLOCK_MB")
             .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
+            .and_then(|v| {
+                let t = v.trim();
+                if t.is_empty() || t.eq_ignore_ascii_case("auto") {
+                    None
+                } else {
+                    t.parse::<u64>().ok()
+                }
+            })
         {
             return mb.clamp(4, 64) << 20;
         }
-        if crate::residency::is_8gb_class() || crate::residency::limited_host_ram() {
-            8 << 20
-        } else {
-            block_bytes()
-        }
+        crate::residency::active_vram_tier().default_staging_block_mb() << 20
     })
 }
 

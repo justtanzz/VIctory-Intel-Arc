@@ -1301,28 +1301,27 @@ pub(crate) fn ulc_opt_enabled() -> bool {
 }
 
 /// Configured number of top mips to drop on large title-filled 2D mipmapped
-/// textures (`VICTORY_TEXTURE_DROP_MIPS`, default `2` on `<= 8.5 GiB` VRAM,
-/// `0` on larger GPUs).
+/// textures (`VICTORY_TEXTURE_DROP_MIPS`, default `auto` by VRAM tier: `2` on
+/// `<= 8.5 GiB` / iGPU, `1` on `10–12 GiB`, `0` on `16+ GiB`).
 #[cfg(windows)]
 pub(crate) fn drop_mips_setting() -> u32 {
     static DROP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *DROP.get_or_init(|| {
-        if let Some(v) = std::env::var("VICTORY_TEXTURE_DROP_MIPS")
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-        {
-            return v.min(4);
+        if let Ok(raw) = std::env::var("VICTORY_TEXTURE_DROP_MIPS") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto")
+                && let Ok(v) = trimmed.parse::<u32>()
+            {
+                return v.min(4);
+            }
         }
-        if crate::residency::is_8gb_class() { 2 } else { 0 }
+        crate::residency::active_vram_tier().default_drop_mips()
     })
 }
 
 /// Maximum target dimension preserved when `VICTORY_TEXTURE_DROP_MIPS` trims
-/// top mips (`VICTORY_TEXTURE_MAX_DIM` / `VICTORY_MAX_TEX_DIM`, default `1024`).
-///
-/// Any texture whose largest side is already `<= max_dim` (including `1024x1024`
-/// 2D UI/loading sprite atlases) keeps 100% native resolution (`base = 0`),
-/// while `2048` shrinks to `1024` (1 mip) and `4096` shrinks to `1024` (2 mips).
+/// top mips (`VICTORY_TEXTURE_MAX_DIM` / `VICTORY_MAX_TEX_DIM`, default `auto`
+/// by VRAM tier: `1024` on `<= 8.5 GiB`, `2048` on `10–12 GiB`, `4096` on `16+ GiB`).
 #[cfg(windows)]
 fn drop_mips_max_dim() -> u64 {
     static MAX_DIM: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -1330,9 +1329,16 @@ fn drop_mips_max_dim() -> u64 {
         std::env::var("VICTORY_TEXTURE_MAX_DIM")
             .or_else(|_| std::env::var("VICTORY_MAX_TEX_DIM"))
             .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
+            .and_then(|s| {
+                let t = s.trim();
+                if t.is_empty() || t.eq_ignore_ascii_case("auto") {
+                    None
+                } else {
+                    t.parse::<u64>().ok()
+                }
+            })
             .filter(|&v| v >= 128)
-            .unwrap_or(1024)
+            .unwrap_or_else(|| crate::residency::active_vram_tier().default_max_tex_dim())
     })
 }
 
@@ -1385,11 +1391,16 @@ fn drop_mips_base_with_max_dim(desc: &ResourceDesc, drop: u32, max_dim: u64) -> 
 fn texture_mip_drop() -> u32 {
     static DROP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *DROP.get_or_init(|| {
-        std::env::var("VICTORY_TEXTURE_MIP_DROP")
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .unwrap_or(0)
-            .min(3)
+        if let Ok(raw) = std::env::var("VICTORY_TEXTURE_MIP_DROP") {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("auto") {
+                return u32::from(crate::residency::active_vram_tier().is_compact());
+            }
+            if let Ok(v) = trimmed.parse::<u32>() {
+                return v.min(3);
+            }
+        }
+        0
     })
 }
 
@@ -1434,7 +1445,17 @@ fn opt_in_mip_drop_base_with(desc: &ResourceDesc, active_drop: u32, opt_in_drop:
 #[cfg(windows)]
 fn force_mip_drop_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_FORCE_MIP_DROP").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        match std::env::var("VICTORY_TEXTURE_FORCE_MIP_DROP")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("1" | "on" | "true") => true,
+            Some("auto") => crate::residency::active_vram_tier().is_compact(),
+            _ => false,
+        }
+    })
 }
 
 #[cfg(windows)]
@@ -2150,8 +2171,16 @@ pub(crate) fn block_room(memory: Option<[u64; 4]>, pending: u64) -> bool {
 pub(crate) fn texture_budget_bytes() -> Option<u64> {
     static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
-        let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
-        mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
+        if let Ok(raw) = std::env::var("VICTORY_TEXTURE_BUDGET_MB") {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("auto") {
+                return Some(crate::residency::active_vram_tier().default_texture_budget_mb() << 20);
+            }
+            if let Ok(mb) = trimmed.parse::<u64>() {
+                return (mb > 0).then_some(mb << 20);
+            }
+        }
+        None
     })
 }
 

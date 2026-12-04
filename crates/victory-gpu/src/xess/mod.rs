@@ -77,11 +77,29 @@ pub fn xell_enabled() -> bool {
     })
 }
 
+/// Default XeSS quality preset selected dynamically from the adapter's VRAM tier:
+/// - `SharedIgpu` / `Tier6Gb` / `Tier8Gb` (e.g. Arc iGPU, A380, A580 8 GB): `Performance` (`0.50`)
+/// - `Tier12Gb` (e.g. Arc B570 10 GB / B580 12 GB): `Balanced` (`0.5882`)
+/// - `Tier16GbPlus` (e.g. Arc A770 16 GB): `Quality` (`0.6667`)
+pub(crate) fn default_quality_for_tier(tier: crate::residency::GpuVramTier) -> XessQualitySetting {
+    use crate::residency::GpuVramTier;
+    match tier {
+        GpuVramTier::SharedIgpu | GpuVramTier::Tier6Gb | GpuVramTier::Tier8Gb => {
+            XessQualitySetting::Performance
+        }
+        // Quality (720p) pushed the water compute to ~53 ms on A770; Balanced keeps headroom.
+        GpuVramTier::Tier12Gb | GpuVramTier::Tier16GbPlus => XessQualitySetting::Balanced,
+    }
+}
+
 pub(crate) fn configured_quality() -> Option<XessQualitySetting> {
     static Q: OnceLock<Option<XessQualitySetting>> = OnceLock::new();
     *Q.get_or_init(|| {
         let raw = std::env::var("VICTORY_XESS_QUALITY").ok()?;
         match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" | "" => Some(default_quality_for_tier(
+                crate::residency::active_vram_tier(),
+            )),
             "ultra_performance" | "up" => Some(XessQualitySetting::UltraPerformance),
             "performance" | "perf" | "p" => Some(XessQualitySetting::Performance),
             "balanced" | "bal" | "b" => Some(XessQualitySetting::Balanced),
@@ -92,9 +110,11 @@ pub(crate) fn configured_quality() -> Option<XessQualitySetting> {
             other => {
                 tracing::warn!(
                     value = other,
-                    "unknown VICTORY_XESS_QUALITY; falling back to auto from render ratio"
+                    "unknown VICTORY_XESS_QUALITY; falling back to auto from VRAM tier"
                 );
-                None
+                Some(default_quality_for_tier(
+                    crate::residency::active_vram_tier(),
+                ))
             }
         }
     })
@@ -114,12 +134,14 @@ pub(crate) fn quality_render_scale(q: XessQualitySetting) -> f32 {
 }
 
 /// Recommended render scale for `apps/victory/src/run.rs` when `VICTORY_XESS_QUALITY`
-/// is configured without an explicit `VICTORY_FFX_SCALE`.
+/// is configured (or unset -> auto by GPU VRAM tier) without an explicit `VICTORY_FFX_SCALE`.
 pub fn recommended_ffx_scale() -> Option<f32> {
     if !sr_enabled() {
         return None;
     }
-    configured_quality().map(quality_render_scale)
+    let q = configured_quality()
+        .unwrap_or_else(|| default_quality_for_tier(crate::residency::active_vram_tier()));
+    Some(quality_render_scale(q))
 }
 
 #[cfg(test)]

@@ -1212,7 +1212,12 @@ fn create() -> windows::core::Result<Host> {
         {
             vendor_id = desc.VendorId;
             device_id = desc.DeviceId;
-            crate::residency::set_adapter_vram(desc.DedicatedVideoMemory as u64);
+            crate::residency::set_adapter_details(
+                desc.VendorId,
+                desc.DeviceId,
+                desc.DedicatedVideoMemory as u64,
+                desc.SharedSystemMemory as u64,
+            );
             let name = String::from_utf16_lossy(
                 &desc.Description[..desc
                     .Description
@@ -1225,7 +1230,10 @@ fn create() -> windows::core::Result<Host> {
                 adapter = %name,
                 vendor = format_args!("{:#06x}", desc.VendorId),
                 device = format_args!("{:#06x}", desc.DeviceId),
+                intel_family = crate::residency::active_intel_family().as_str(),
+                vram_tier = crate::residency::active_vram_tier().as_str(),
                 vram_mb = desc.DedicatedVideoMemory >> 20,
+                shared_mb = desc.SharedSystemMemory >> 20,
                 is_8gb_class = crate::residency::is_8gb_class(),
                 residency_soft_mib = soft >> 20,
                 residency_hard_mib = hard >> 20,
@@ -1985,7 +1993,8 @@ impl Drop for PooledPrelude {
 /// Shared pool of idle preludes reused across submissions, capped at [`MAX_PRELUDES`].
 static PRELUDES: Mutex<Vec<IdlePrelude>> = Mutex::new(Vec::new());
 
-/// Cap on idle preludes kept alive (`256`, override via `VICTORY_MAX_PRELUDES`).
+/// Cap on idle preludes kept alive (`256` default, `128` on <=16 GB RAM,
+/// override via `VICTORY_MAX_PRELUDES`).
 const MAX_PRELUDES: usize = 256;
 
 fn max_preludes() -> usize {
@@ -1993,9 +2002,22 @@ fn max_preludes() -> usize {
     *MAX.get_or_init(|| {
         std::env::var("VICTORY_MAX_PRELUDES")
             .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
+            .and_then(|v| {
+                let t = v.trim();
+                if t.is_empty() || t.eq_ignore_ascii_case("auto") {
+                    None
+                } else {
+                    t.parse::<usize>().ok()
+                }
+            })
             .map(|n| n.clamp(1, 1024))
-            .unwrap_or(MAX_PRELUDES)
+            .unwrap_or_else(|| {
+                if crate::residency::tight_host_ram() {
+                    64
+                } else {
+                    MAX_PRELUDES
+                }
+            })
     })
 }
 
@@ -2818,7 +2840,10 @@ fn world_single_submit_eval(
                 Some("first-world-frame")
             } else if world_frames_seen > 0 && world_frames_seen <= entry_frame_budget {
                 Some("world-entry-frames")
-            } else if last_slow_ms != 0 && now.saturating_sub(last_slow_ms) <= cooldown_ms {
+            } else if list_count > 4
+                && last_slow_ms != 0
+                && now.saturating_sub(last_slow_ms) <= cooldown_ms
+            {
                 Some("slow-submit-cooldown")
             } else {
                 None
@@ -2857,9 +2882,17 @@ fn note_slow_gpu_submission(ms: u64) {
 }
 
 /// Returns `true` when command lists must be submitted individually to stay well below
-/// the 2-second Windows WDDM TDR (`0x887A0006`) during world-entry shader warm bursts.
+/// the 2-second Windows WDDM TDR (`0x887A0006`) during world-entry or scene-skip bursts.
 pub(crate) fn world_single_submit_active(list_count: usize) -> bool {
     let cooldown = world_warm_cooldown_ms();
+    let now = now_ms();
+    // When skipping a cutscene or entering a new zone with a warm `.pso` cache,
+    // dozens of pipelines bind for the first time with `making == 0`. Arm the
+    // single-submit cooldown BEFORE submitting the multi-list transition batch.
+    let first_binds = crate::pipeline::take_first_binds();
+    if first_binds >= 16 {
+        LAST_SLOW_SUBMIT_MS.store(now.max(1), Ordering::Relaxed);
+    }
     let making = crate::pipeline::making();
     let reason = world_single_submit_eval(
         world_submit_mode(),
@@ -2868,7 +2901,7 @@ pub(crate) fn world_single_submit_active(list_count: usize) -> bool {
         WORLD_FRAMES_SEEN.load(Ordering::Relaxed),
         world_entry_frames(),
         list_count,
-        now_ms(),
+        now,
         LAST_SLOW_SUBMIT_MS.load(Ordering::Relaxed),
         cooldown,
     );
@@ -2941,7 +2974,11 @@ mod world_submit_tests {
             None
         );
         assert_eq!(
-            world_single_submit_eval(WorldSubmitMode::Auto, false, 0, 50, 30, 2, 22_000, 20_000, 5000),
+            world_single_submit_eval(WorldSubmitMode::Auto, false, 0, 50, 30, 4, 22_000, 20_000, 5000),
+            None
+        );
+        assert_eq!(
+            world_single_submit_eval(WorldSubmitMode::Auto, false, 0, 50, 30, 8, 22_000, 20_000, 5000),
             Some("slow-submit-cooldown")
         );
         assert_eq!(
@@ -3499,21 +3536,26 @@ static UPLOAD_POOL: Mutex<UploadPool> = Mutex::new(UploadPool {
     bytes: 0,
 });
 
-fn upload_pool_budget_for(
+fn upload_pool_budget_for_ram(
     on: bool,
     critical_commit: bool,
     vram_critical: bool,
     pressured: bool,
     vram_pressured: bool,
     limited_host_ram: bool,
+    tight_host_ram: bool,
 ) -> u64 {
     if !on || critical_commit || pressured {
         0
+    } else if tight_host_ram {
+        // Keep an 8 MiB working upload pool on <=16 GB host RAM to trim Shared (PCIe)
+        // footprint while avoiding per-list WDDM alloc/destroy churn.
+        8 << 20
     } else if vram_critical || vram_pressured {
         // `UPLOAD_POOL` stores system-RAM (`UPLOAD` / `CUSTOM WRITE_BACK L0`)
         // buffers using 0 bytes of dedicated VRAM: retain a 16 MiB working
-        // pool under VRAM pressure to avoid per-list WDDM alloc/destroy churn
-        // inside `ReaperResetUs`.
+        // pool under VRAM pressure to avoid per-list
+        // WDDM alloc/destroy churn inside `ReaperResetUs`.
         16 << 20
     } else if limited_host_ram {
         64 << 20
@@ -3522,14 +3564,35 @@ fn upload_pool_budget_for(
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+fn upload_pool_budget_for(
+    on: bool,
+    critical_commit: bool,
+    vram_critical: bool,
+    pressured: bool,
+    vram_pressured: bool,
+    limited_host_ram: bool,
+) -> u64 {
+    upload_pool_budget_for_ram(
+        on,
+        critical_commit,
+        vram_critical,
+        pressured,
+        vram_pressured,
+        limited_host_ram,
+        false,
+    )
+}
+
 fn upload_pool_budget() -> u64 {
-    upload_pool_budget_for(
+    upload_pool_budget_for_ram(
         upload_pool_on(),
         crate::residency::critical_commit(),
         crate::residency::vram_critical(),
         crate::residency::pressured(),
         crate::residency::vram_pressured(),
         crate::residency::limited_host_ram(),
+        crate::residency::tight_host_ram(),
     )
 }
 

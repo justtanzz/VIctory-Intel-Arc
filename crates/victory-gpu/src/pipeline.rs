@@ -402,6 +402,16 @@ fn pipeline<'a>(this: This) -> &'a Pipeline {
 
 /// List method: logs each pipeline's shaders the first time a list binds
 /// it, so a run lists the shaders its frames need first.
+static FIRST_BINDS_PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Drains the count of pipelines bound for the first time since the previous check
+/// (used by `host::world_single_submit_active` to detect scene-transition PSO bursts
+/// before submitting a multi-list batch that could exceed the 2s WDDM TDR).
+#[cfg(windows)]
+pub(crate) fn take_first_binds() -> u64 {
+    FIRST_BINDS_PENDING.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) fn bound(this: This) {
     if this.is_null() {
         return;
@@ -415,6 +425,7 @@ pub(crate) fn bound(this: This) {
     if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
+    FIRST_BINDS_PENDING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     for shader in &p.shaders {
         tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
     }

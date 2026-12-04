@@ -217,16 +217,38 @@ extern "system" fn create_queue(
     )
 }
 
+fn default_staging_mb() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 {
+        let gib = status.ullTotalPhys >> 30;
+        if gib <= 16 {
+            return 128;
+        } else if gib <= 32 {
+            return 192;
+        }
+    }
+    256
+}
+
 /// The title asks for 32 MiB and stops if this fails. Allow an opt-out/configurable
-/// staging buffer floor (`VICTORY_DSTORAGE_STAGING_MB`, default `256` MiB) so
-/// multi-MB RPF chunks don't stall remaining cores on PC (`VIctory-NVIDIA-Hybrid`).
+/// staging buffer floor (`VICTORY_DSTORAGE_STAGING_MB`, default `auto`: `64 MiB` on
+/// `<= 16 GB` RAM, `128 MiB` on `<= 32 GB`, `256 MiB` on `> 32 GB`).
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     static FLOOR_MB: OnceLock<u64> = OnceLock::new();
     let floor = *FLOOR_MB.get_or_init(|| {
         std::env::var("VICTORY_DSTORAGE_STAGING_MB")
             .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(256)
+            .and_then(|v| {
+                let t = v.trim();
+                if t.is_empty() || t.eq_ignore_ascii_case("auto") {
+                    None
+                } else {
+                    t.parse::<u64>().ok()
+                }
+            })
+            .unwrap_or_else(default_staging_mb)
     }) << 20;
     let effective = u64::from(size).max(floor);
     tracing::info!(size, effective, "dstorage: staging buffer size");

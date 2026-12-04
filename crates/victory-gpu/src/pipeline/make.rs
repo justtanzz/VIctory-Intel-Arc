@@ -197,6 +197,7 @@ pub(crate) fn try_igc_lock() -> IgcTryGuard {
 fn skip_tiled_shadows_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
+        // Skipping tiled shadows left blocky light squares and black characters.
         let on = eval_bool_policy(env_flag_override("VICTORY_SKIP_TILED_SHADOWS"), false);
         if on {
             tracing::info!(
